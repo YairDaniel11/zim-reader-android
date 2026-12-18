@@ -41,7 +41,7 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
 
       - name: Publish to GitHub Release
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

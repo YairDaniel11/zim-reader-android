@@ -42,6 +42,7 @@ public class ReaderActivity extends Activity {
     public static final String EX_FIND = "find";
     public static final String EX_Y = "y";
     public static final String EX_RANDOM = "random";
+    private static final String ST_Y = "scrollY";
 
     private static final String BASE = "https://zim.local/";
     private static final int BAR_DP = 56;
@@ -121,7 +122,10 @@ public class ReaderActivity extends Activity {
         web.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, android.view.MotionEvent e) {
-                if (autoScrolling && e.getAction() == android.view.MotionEvent.ACTION_DOWN) stopAutoScroll();
+                if (e.getAction() == android.view.MotionEvent.ACTION_DOWN) {
+                    cancelRestore();
+                    if (autoScrolling) stopAutoScroll();
+                }
                 return false;
             }
         });
@@ -148,7 +152,12 @@ public class ReaderActivity extends Activity {
         click(R.id.btnMenu, new Runnable() { public void run() { showMenu(); } });
 
         String restore = state != null ? state.getString(EX_PATH) : null;
+        if (restore != null) {
+            stateY = state.getInt(ST_Y, 0);
+            stateY = stateY > 0 ? stateY : 0;
+        }
         handleIntent(getIntent(), restore);
+        if (restore != null) forceY = 0;   // שחזור אחרי סגירה ע"י המערכת: לא לחזור לסימנייה הישנה
         web.setFocusableInTouchMode(true);
         web.requestFocus();
         web.post(new Runnable() {
@@ -249,13 +258,28 @@ public class ReaderActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (isSamePage(intent)) return;   // אותו עמוד שכבר פתוח: לא טוענים מחדש (זה החזיר לראש הדף)
         handleIntent(intent, null);
+    }
+
+    /** הבקשה פותחת בדיוק את העמוד שכבר מוצג, בלי סימנייה/חיפוש/ערך אקראי. */
+    private boolean isSamePage(Intent intent) {
+        String book = intent.getStringExtra(EX_BOOK);
+        String path = intent.getStringExtra(EX_PATH);
+        return book != null && book.equals(bookPath) && curPath != null
+                && (path == null || path.equals(curPath))
+                && intent.getIntExtra(EX_Y, 0) <= 0
+                && intent.getStringExtra(EX_FIND) == null
+                && !intent.getBooleanExtra(EX_RANDOM, false);
     }
 
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
-        if (curPath != null) out.putString(EX_PATH, curPath);
+        if (curPath != null) {
+            out.putString(EX_PATH, curPath);
+            out.putInt(ST_Y, readingY());
+        }
     }
 
     private void handleIntent(Intent intent, String restorePath) {
@@ -367,7 +391,7 @@ public class ReaderActivity extends Activity {
 
     private void toggleBookmark() {
         if (curPath == null) return;
-        boolean on = Prefs.toggleBookmark(this, bookPath, curPath, pageTitle(), web.getScrollY());
+        boolean on = Prefs.toggleBookmark(this, bookPath, curPath, pageTitle(), readingY());
         updateBookmarkIcon();
         Toast.makeText(this, on ? "נוספה סימנייה" : "הסימנייה הוסרה", Toast.LENGTH_SHORT).show();
     }
@@ -531,12 +555,61 @@ public class ReaderActivity extends Activity {
     // ---------- כרטיסיות ----------
 
     private int pendingScrollY;
+    private int stateY;                   // מיקום גלילה שנשמר ב-onSaveInstanceState (שחזור אחרי סגירה)
     private int forceY;                  // מיקום גלילה מסימנייה (גובר על הכרטיסייה)
     private int lastY;                    // מיקום הגלילה האחרון הידוע בעמוד הנוכחי
     private boolean tabSwitching;         // מעבר יזום בין כרטיסיות (לא ליצור כרטיסייה חדשה)
     private boolean tabInitialized;
     private String tabBook, tabPath;      // העמוד שהכרטיסייה הנוכחית מציגה
     private final android.os.Handler pollHandler = new android.os.Handler();
+
+    /*
+     * החזרת מיקום הקריאה. בעבר הגלילה הוחזרה רק פעמיים (אחרי 250 ו-900 מ"ש), ובמכשיר איטי העמוד
+     * עוד לא היה ארוך מספיק: הגלילה נעצרה בראש הדף, ובשמירה הבאה המיקום הנכון נמחק. בנוסף כל לחיצת
+     * מקש ביטלה את ההחזרה (showKeyHint מנקה את כל ההודעות של hintHandler). עכשיו מנסים שוב ושוב עד
+     * שהעמוד מגיע למקום (או עד שהמשתמש גולל בעצמו), ועד אז שומרים את המקום המבוקש ולא את המקום הזמני.
+     */
+    private static final int RESTORE_TICK_MS = 250;
+    private static final int RESTORE_MAX_TICKS = 60;       // עד 15 שניות לעמוד כבד במכשיר איטי
+    private int restoreTarget = -1;                        // מיקום שעוד לא הוחזר במלואו (-1 = אין)
+    private int restoreTicks;
+    private int restoreHits;
+    private final android.os.Handler restoreHandler = new android.os.Handler();
+    private final Runnable restoreTick = new Runnable() {
+        @Override
+        public void run() {
+            if (restoreTarget < 0) return;
+            if (web.getScrollY() != restoreTarget) web.scrollTo(web.getScrollX(), restoreTarget);
+            // הגענו: ממשיכים עוד רגע למקרה שתמונות או גופנים משנים את גובה העמוד
+            restoreHits = Math.abs(web.getScrollY() - restoreTarget) <= 2 ? restoreHits + 1 : 0;
+            if (restoreHits >= 4 || ++restoreTicks >= RESTORE_MAX_TICKS) {
+                restoreTarget = -1;
+                return;
+            }
+            restoreHandler.postDelayed(this, RESTORE_TICK_MS);
+        }
+    };
+
+    /** מתחיל להחזיר את העמוד למיקום y (0 או פחות = בלי החזרה). */
+    private void startRestore(int y) {
+        restoreHandler.removeCallbacks(restoreTick);
+        restoreTarget = y > 0 ? y : -1;
+        restoreTicks = 0;
+        restoreHits = 0;
+        if (restoreTarget > 0) restoreHandler.postDelayed(restoreTick, RESTORE_TICK_MS);
+    }
+
+    /** המשתמש גלל או לחץ מקש: מפסיקים להחזיר, כדי לא למשוך אותו בחזרה. */
+    private void cancelRestore() {
+        if (restoreTarget < 0) return;
+        restoreTarget = -1;
+        restoreHandler.removeCallbacks(restoreTick);
+    }
+
+    /** מיקום הקריאה לשמירה: המקום המבוקש כשהחזרה עוד לא הסתיימה, אחרת המקום בפועל. */
+    private int readingY() {
+        return restoreTarget > 0 ? restoreTarget : web.getScrollY();
+    }
     private final Runnable scrollPoller = new Runnable() {
         @Override
         public void run() {
@@ -582,6 +655,8 @@ public class ReaderActivity extends Activity {
             tabInitialized = true;
             Prefs.Item it = pushTab(tabs, bookPath, p);
             pendingScrollY = it.y;           // חזרה לאותו עמוד: ממשיכים מהמקום המדויק
+            if (stateY > 0) pendingScrollY = stateY;
+            stateY = 0;
             Prefs.saveTabs(this, tabs);
             return;
         }
@@ -608,7 +683,7 @@ public class ReaderActivity extends Activity {
 
     /** מיקום הגלילה האמיתי של ה-WebView (פיקסלים אמיתיים). */
     private void withScrollY(final ValueCallback<Integer> cb) {
-        cb.onReceiveValue(web.getScrollY());
+        cb.onReceiveValue(readingY());
     }
 
     private float scale() {
@@ -811,8 +886,12 @@ public class ReaderActivity extends Activity {
         appliedLegacy = legacyCss;
         applyBars();
         if (reload && curPath != null) {
-            pendingScrollY = web.getScrollY();
+            pendingScrollY = readingY();
             web.reload();
+        }
+        if (restoreTarget > 0 && !reload) {
+            restoreHandler.removeCallbacks(restoreTick);
+            restoreHandler.postDelayed(restoreTick, RESTORE_TICK_MS);
         }
         pollHandler.removeCallbacks(scrollPoller);
         pollHandler.postDelayed(scrollPoller, 1000);
@@ -823,6 +902,7 @@ public class ReaderActivity extends Activity {
         super.onPause();
         stopAutoScroll();
         pollHandler.removeCallbacks(scrollPoller);
+        restoreHandler.removeCallbacks(restoreTick);   // ממשיך ב-onResume
         // שומר את מיקום הגלילה של הכרטיסייה הנוכחית
         withScrollY(new ValueCallback<Integer>() {
             @Override
@@ -1244,6 +1324,7 @@ public class ReaderActivity extends Activity {
             return true;
         }
         if (a == Keys.NONE) return false;
+        if (down) cancelRestore();
         if (down && ev.getRepeatCount() == 0) showKeyHint(ev, a);
 
         // פעולות כלליות
@@ -1545,7 +1626,10 @@ public class ReaderActivity extends Activity {
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             String p = pathFromUrl(url);
             if (p != null) {
-                if (!p.equals(curPath)) stopAutoScroll();
+                if (!p.equals(curPath)) {
+                    stopAutoScroll();
+                    cancelRestore();
+                }
                 curPath = p;
                 onNavigate(p);
             }
@@ -1572,16 +1656,8 @@ public class ReaderActivity extends Activity {
             tabSwitching = false;
             lastY = restoreY;
             syncCurrentTab(restoreY > 0 ? restoreY : 0);
-            Runnable restore = new Runnable() {
-                @Override
-                public void run() {
-                    web.scrollTo(0, restoreY);
-                }
-            };
-            if (restoreY > 0) {
-                hintHandler.postDelayed(restore, 250);
-                hintHandler.postDelayed(restore, 900);
-            } else if (url.indexOf('#') > 0) {
+            startRestore(restoreY);          // רץ עד שהעמוד מגיע למקום
+            if (restoreY <= 0 && url.indexOf('#') > 0) {
                 hintHandler.postDelayed(new Runnable() {
                     @Override
                     public void run() {

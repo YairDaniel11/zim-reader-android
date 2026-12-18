@@ -31,6 +31,15 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         ThemeUtil.applyTheme(this);
         super.onCreate(savedInstanceState);
+        // חזרה לאפליקציה מסמל ההפעלה כשהיא כבר פתוחה: בחלק מהמכשירים (בעיקר אחרי התקנה ופתיחה
+        // ממסך ההתקנה) אנדרואיד פותח עוד מסך ספרייה מעל הקורא, וזה פתח את הספר מחדש מראש הדף.
+        // במקרה כזה סוגרים את המסך הכפול, והמשתמש חוזר לקורא בדיוק איפה שהיה.
+        Intent start = getIntent();
+        if (!isTaskRoot() && start != null && Intent.ACTION_MAIN.equals(start.getAction())
+                && start.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            finish();
+            return;
+        }
         setContentView(R.layout.activity_main);
         ThemeUtil.forceRtl(this);
         Library.init(this);
